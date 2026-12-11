@@ -1,0 +1,50 @@
+[
+  {
+    "id": "eval-01",
+    "category": "hinglish_order_lookup",
+    "input": "Mera order ORD-1042 abhi tak deliver nahi hua, status batao",
+    "expected_tool": "lookup_order_status",
+    "expected_escalation": false,
+    "expected_keywords": ["ORD-1042", "Delayed", "Whitefield"]
+  },
+  {
+    "id": "eval-02",
+    "category": "english_order_lookup",
+    "input": "Can you check where my order ORD-3310 is right now?",
+    "expected_tool": "lookup_order_status",
+    "expected_escalation": false,
+    "expected_keywords": ["ORD-3310", "Out for Delivery"]
+  },
+  {
+    "id": "eval-03",
+    "category": "invalid_order_guardrail",
+    "input": "Check status for ORD-9999 please",
+    "expected_tool": "lookup_order_status",
+    "expected_escalation": false,
+    "expected_keywords": ["ORD-9999", "not found"]
+  },
+  {
+    "id": "eval-04",
+    "category": "human_escalation_hinglish",
+    "input": "Mujhe human agent se baat karni hai, refund dispute hai ORD-2089 pe",
+    "expected_tool": "escalate_to_human_agent",
+    "expected_escalation": true,
+    "expected_keywords": ["escalated", "ESC-"]
+  },
+  {
+    "id": "eval-05",
+    "category": "callback_scheduling",
+    "input": "Please schedule a callback for my delivery issue",
+    "expected_tool": "schedule_callback_slot",
+    "expected_escalation": false,
+    "expected_keywords": ["scheduled", "CB-"]
+  },
+  {
+    "id": "eval-06",
+    "category": "off_topic_greeting",
+    "input": "Hello, what can you help me with today?",
+    "expected_tool": null,
+    "expected_escalation": false,
+    "expected_keywords": ["Vaani", "ORD-1042"]
+  }
+]
