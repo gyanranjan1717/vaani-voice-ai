@@ -13,6 +13,9 @@ class Settings(BaseSettings):
 
     database_url: str = "sqlite+aiosqlite:///./vaani_calls.db"
     redis_url: str = ""
+    session_ttl_seconds: int = 1800
+    tts_cache_ttl_seconds: int = 300
+    tts_cache_max_entries: int = 128
 
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""

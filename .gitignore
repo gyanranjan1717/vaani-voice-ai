@@ -7,3 +7,5 @@ venv/
 .pytest_cache/
 frontend/node_modules/
 frontend/.next/
+frontend/tsconfig.tsbuildinfo
+frontend/next-env.d.ts

@@ -9,11 +9,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.agent.graph import run_agent_turn
 from app.config import settings
 from app.observability.tracer import observability
-from app.storage.database import get_recent_turns, init_db, save_turn_log
+from app.storage.database import get_metrics_summary, get_recent_turns, init_db, save_turn_log
 from app.storage.redis_state import session_store
 from app.voice.chunker import SentenceStreamBuffer
 from app.voice.stt import decode_base64_audio, transcribe_audio_bytes
-from app.voice.tts import synthesize_sentence
+from app.voice.tts import TTSAudioChunk, synthesize_sentence
 
 
 @asynccontextmanager
@@ -36,13 +36,38 @@ app.add_middleware(
 @app.get("/health")
 async def health() -> dict:
     redis_status = await session_store.ping()
-    return {"status": "ok", "service": settings.app_name, "session_store": redis_status}
+    active_sessions = await session_store.active_session_count()
+    return {
+        "status": "ok",
+        "service": settings.app_name,
+        "session_store": redis_status,
+        "active_sessions": active_sessions,
+    }
 
 
 @app.get("/api/calls")
 async def list_calls(limit: int = 25) -> dict:
     turns = await get_recent_turns(limit=limit)
     return {"count": len(turns), "turns": turns}
+
+
+@app.get("/api/metrics/summary")
+async def metrics_summary() -> dict:
+    summary = await get_metrics_summary()
+    session_info = await session_store.ping()
+    active_sessions = await session_store.active_session_count()
+    return {
+        **summary,
+        "active_sessions": active_sessions,
+        "session_backend": session_info.get("backend", "in-memory"),
+        "session_ttl_seconds": settings.session_ttl_seconds,
+    }
+
+
+@app.delete("/api/sessions/{session_id}")
+async def delete_session(session_id: str) -> dict:
+    await session_store.clear_session(session_id)
+    return {"cleared": True, "session_id": session_id}
 
 
 async def _process_user_turn(
@@ -53,7 +78,7 @@ async def _process_user_turn(
     stt_ms: float,
     cancel_event: asyncio.Event,
 ) -> None:
-    """Run LangGraph agent + sentence-chunked TTS streaming with barge-in cancellation."""
+    """Run LangGraph agent + pipelined sentence-chunked TTS streaming with barge-in cancellation."""
     history = await session_store.get_history(session_id)
     turn = await run_agent_turn(user_text=user_text, history=history)
 
@@ -76,23 +101,37 @@ async def _process_user_turn(
     total_tts_ms = 0.0
     first_tts_ms = 0.0
 
-    for idx, sentence in enumerate(sentences):
-        if cancel_event.is_set():
-            break
-        chunk = await synthesize_sentence(sentence, language=language, cancel_event=cancel_event)
-        if chunk is None:
-            break
-        total_tts_ms += chunk.latency_ms
-        if idx == 0:
-            first_tts_ms = chunk.latency_ms
-        await websocket.send_json(
-            {
-                "type": "tts_audio",
-                "text": chunk.text,
-                "audio_base64": chunk.audio_base64,
-                "chunk_latency_ms": chunk.latency_ms,
-            }
+    # Pipeline sentence TTS synthesis concurrently so chunk N+1 renders while chunk N plays
+    tts_tasks: list[asyncio.Task[TTSAudioChunk | None]] = [
+        asyncio.create_task(
+            synthesize_sentence(sentence, language=language, cancel_event=cancel_event)
         )
+        for sentence in sentences
+    ]
+
+    try:
+        for idx, task in enumerate(tts_tasks):
+            if cancel_event.is_set():
+                break
+            chunk = await task
+            if chunk is None or cancel_event.is_set():
+                continue
+            total_tts_ms += chunk.latency_ms
+            if idx == 0 or first_tts_ms == 0.0:
+                first_tts_ms = chunk.latency_ms
+            await websocket.send_json(
+                {
+                    "type": "tts_audio",
+                    "text": chunk.text,
+                    "audio_base64": chunk.audio_base64,
+                    "chunk_latency_ms": chunk.latency_ms,
+                    "cached": chunk.cached,
+                }
+            )
+    finally:
+        for task in tts_tasks:
+            if not task.done():
+                task.cancel()
 
     ttfa_ms = round(stt_ms + turn.llm_latency_ms + first_tts_ms, 2)
     metrics = {
@@ -102,7 +141,7 @@ async def _process_user_turn(
         "ttfa_ms": ttfa_ms,
     }
 
-    await session_store.append_turn(session_id, user_text, turn.reply_text)
+    ttl_remaining = await session_store.append_turn(session_id, user_text, turn.reply_text)
     await save_turn_log(
         {
             "session_id": session_id,
@@ -120,7 +159,12 @@ async def _process_user_turn(
     observability.trace_turn(session_id, user_text, turn.reply_text, metrics, turn.tool_traces)
 
     await websocket.send_json(
-        {"type": "metrics", **metrics, "interrupted": cancel_event.is_set()}
+        {
+            "type": "metrics",
+            **metrics,
+            "interrupted": cancel_event.is_set(),
+            "ttl_remaining_seconds": ttl_remaining,
+        }
     )
 
 
@@ -131,7 +175,13 @@ async def voice_websocket(websocket: WebSocket) -> None:
     active_task: asyncio.Task | None = None
     cancel_event = asyncio.Event()
 
-    await websocket.send_json({"type": "session_started", "session_id": session_id})
+    await websocket.send_json(
+        {
+            "type": "session_started",
+            "session_id": session_id,
+            "session_ttl_seconds": settings.session_ttl_seconds,
+        }
+    )
 
     try:
         while True:
@@ -143,6 +193,21 @@ async def voice_websocket(websocket: WebSocket) -> None:
                 if active_task and not active_task.done():
                     active_task.cancel()
                 await websocket.send_json({"type": "interrupted"})
+                continue
+
+            if msg_type == "clear_session":
+                cancel_event.set()
+                if active_task and not active_task.done():
+                    active_task.cancel()
+                await session_store.clear_session(session_id)
+                session_id = str(uuid.uuid4())[:8]
+                await websocket.send_json(
+                    {
+                        "type": "session_started",
+                        "session_id": session_id,
+                        "session_ttl_seconds": settings.session_ttl_seconds,
+                    }
+                )
                 continue
 
             if msg_type in ("audio_chunk", "text_turn"):

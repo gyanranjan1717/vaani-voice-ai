@@ -69,3 +69,34 @@ async def get_recent_turns(limit: int = 25) -> list[dict[str, Any]]:
             }
             for r in rows
         ]
+
+
+async def get_metrics_summary() -> dict[str, Any]:
+    """Compute aggregate latency and barge-in metrics across stored call turns."""
+    async with AsyncSessionLocal() as session:
+        stmt = select(CallTurnLog).order_by(CallTurnLog.id.desc()).limit(500)
+        rows = (await session.execute(stmt)).scalars().all()
+        if not rows:
+            return {
+                "total_turns": 0,
+                "avg_stt_ms": 0.0,
+                "avg_llm_ms": 0.0,
+                "avg_tts_ms": 0.0,
+                "avg_ttfa_ms": 0.0,
+                "p95_ttfa_ms": 0.0,
+                "barge_in_rate": 0.0,
+            }
+
+        n = len(rows)
+        ttfa_values = sorted(r.ttfa_ms for r in rows)
+        p95_idx = min(n - 1, max(0, int(0.95 * (n - 1))))
+        interrupted_count = sum(1 for r in rows if r.interrupted)
+        return {
+            "total_turns": n,
+            "avg_stt_ms": round(sum(r.stt_ms for r in rows) / n, 1),
+            "avg_llm_ms": round(sum(r.llm_ms for r in rows) / n, 1),
+            "avg_tts_ms": round(sum(r.tts_ms for r in rows) / n, 1),
+            "avg_ttfa_ms": round(sum(r.ttfa_ms for r in rows) / n, 1),
+            "p95_ttfa_ms": round(ttfa_values[p95_idx], 1),
+            "barge_in_rate": round(interrupted_count / n, 3),
+        }
